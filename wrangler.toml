@@ -1,0 +1,32 @@
+# TalkaboutCSV ("DataLens Studio") — Cloudflare Workers deployment.
+#
+# Deploy (free tier, no card required):
+#   npm run build:worker                 # vite build + esbuild worker bundle
+#   npx wrangler secret put GEMINI_API_KEY   # paste the free Gemini API key
+#   npx wrangler deploy                  # publishes worker + static assets
+#
+# Local preview:
+#   npm run build:worker
+#   npx wrangler dev                     # serves http://localhost:8787
+#   # optional local vars (gitignored): create .dev.vars with
+#   # GEMINI_API_KEY=<key> — never commit a real key.
+#
+# Workers-specific behaviour vs the Express server (server.ts):
+# - Sessions and active generations are in-memory per isolate: a follow-up
+#   analysis may hit a different isolate and report "session expired".
+# - Quota is in-memory (resets when the isolate recycles) instead of
+#   quota_cache.json.
+# - No GCP metadata server: the service-account token is always null, so
+#   /api/download-file and GCS fetches are anonymous (public objects only).
+# - /output/:runId/charts/:chartFile is dropped (charts are SVG data URIs).
+# - The Express server still works unchanged: `npm run build` + `npm start`.
+
+name = "talkaboutcsv"
+main = "dist/worker.js"
+compatibility_date = "2025-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "./dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
