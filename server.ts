@@ -7,27 +7,20 @@ dotenv.config({ path: [".env.local", ".env"] });
 import express from "express";
 import path from "path";
 import {
-  createInteraction,
-  streamInteraction,
-  API_BASE_URL,
-} from "./server/lib/agentClient.ts";
-import { extractJsonBlocks } from "./server/lib/jsonExtractor.ts";
+  parseAndProfileCsv,
+  type ParsedTable,
+} from "./server/lib/dataEngine.ts";
+import { runFreeGeminiAnalysis } from "./server/lib/freeGeminiAnalyst.ts";
 import {
   enrichReportWithGemini,
   needsNarrativeEnrichment,
 } from "./server/lib/reportSynthesizer.ts";
 import {
-  GCS_MANIFEST_TARGET,
-  SANDBOX_DATA_DIR,
-  SANDBOX_DOWNLOAD_SCRIPT,
-  buildGcsManifest,
   buildGcsObjectMediaUrl,
-  formatGcsUri,
   isBucketAllowed,
   isBucketProxyAllowed,
   parseAllowedBuckets,
   parseGcsUri,
-  type GcsManifestEntry,
   type GcsObjectRef,
 } from "./server/lib/gcsSources.ts";
 import fs from "fs";
@@ -48,22 +41,27 @@ function getClientId(req: express.Request): string | null {
   return CLIENT_ID_RE.test(trimmed) ? trimmed : null;
 }
 
-const ownedEnvironments = new Map<string, string>();
-function recordOwnedEnvironment(id: string | undefined, clientId: string | null): void {
-  if (!id || id === "remote" || !ENV_ID_RE.test(id) || !clientId) return;
-  if (ownedEnvironments.has(id)) {
-    ownedEnvironments.delete(id);
+interface FreeSessionEntry {
+  clientId: string;
+  tables: ParsedTable[];
+  turns: Array<{ question: string; summary: string }>;
+}
+
+const freeAnalysisSessions = new Map<string, FreeSessionEntry>();
+function saveFreeSession(id: string, entry: FreeSessionEntry): void {
+  if (freeAnalysisSessions.has(id)) {
+    freeAnalysisSessions.delete(id);
   }
-  ownedEnvironments.set(id, clientId);
-  if (ownedEnvironments.size > 500) {
-    const oldest = ownedEnvironments.keys().next().value;
-    if (oldest) ownedEnvironments.delete(oldest);
+  freeAnalysisSessions.set(id, entry);
+  if (freeAnalysisSessions.size > 100) {
+    const oldest = freeAnalysisSessions.keys().next().value;
+    if (oldest) freeAnalysisSessions.delete(oldest);
   }
 }
 
 function isEnvironmentOwnedBy(id: string | undefined, clientId: string | null): boolean {
   if (!id || id === "remote" || !ENV_ID_RE.test(id) || !clientId) return false;
-  return ownedEnvironments.get(id) === clientId;
+  return freeAnalysisSessions.get(id)?.clientId === clientId;
 }
 
 const HOST_HEADER_RE = /^[A-Za-z0-9.-]+(:\d{1,5})?$/;
@@ -99,104 +97,6 @@ async function getGcpAccessToken(): Promise<string | null> {
     );
   }
   return null;
-}
-
-function extractTarInMemory(tarBuffer: Buffer): Record<string, Buffer> {
-  const files: Record<string, Buffer> = {};
-  let offset = 0;
-
-  while (offset + 512 <= tarBuffer.length) {
-    let isEnd = true;
-    for (let i = 0; i < 512; i++) {
-      if (tarBuffer[offset + i] !== 0) {
-        isEnd = false;
-        break;
-      }
-    }
-    if (isEnd) break;
-
-    let name = "";
-    for (let i = 0; i < 100; i++) {
-      const charCode = tarBuffer[offset + i];
-      if (charCode === 0) break;
-      name += String.fromCharCode(charCode);
-    }
-    name = name.trim();
-
-    let sizeStr = "";
-    for (let i = 124; i < 136; i++) {
-      const charCode = tarBuffer[offset + i];
-      if (charCode === 0 || charCode === 32) continue;
-      sizeStr += String.fromCharCode(charCode);
-    }
-    const size = parseInt(sizeStr, 8);
-
-    const typeflag = tarBuffer[offset + 156];
-    const isRegularFile = typeflag === 0 || typeflag === 48;
-
-    offset += 512; // skip header
-
-    if (name && isRegularFile && !isNaN(size) && size > 0) {
-      if (offset + size <= tarBuffer.length) {
-        files[name] = tarBuffer.subarray(offset, offset + size);
-      }
-    }
-
-    const paddedSize = Math.ceil(size / 512) * 512;
-    offset += paddedSize;
-  }
-
-  return files;
-}
-
-function extractEnvironmentId(interaction: any): string | undefined {
-  if (!interaction || typeof interaction !== "object") return undefined;
-  const environment = interaction.environment;
-  const candidates = [
-    environment?.env_id,
-    environment?.environment_id,
-    environment?.id,
-    environment?.name,
-    interaction.environment_id,
-    interaction.env_id,
-  ];
-  const value = candidates.find(
-    (candidate) => typeof candidate === "string" && candidate.trim(),
-  );
-  if (typeof value !== "string") return undefined;
-  return value.replace(/^environments?\//, "").replace(/^environment-/, "");
-}
-
-function extractInteractionId(interaction: any): string | undefined {
-  if (!interaction || typeof interaction !== "object") return undefined;
-  const value =
-    interaction.name || interaction.id || interaction.interaction_id;
-  return typeof value === "string" && value.trim() ? value.trim() : undefined;
-}
-
-type AgentSource =
-  | { type: "inline"; content: string; target: string }
-  | { type: "repository"; source: string; target: string };
-
-function loadAgentFiles(dir: string, basePath: string): AgentSource[] {
-  let files: AgentSource[] = [];
-  if (!fs.existsSync(dir)) return files;
-
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry.name);
-    const targetPath = path.posix.join(basePath, entry.name);
-    if (entry.isDirectory()) {
-      files = files.concat(loadAgentFiles(fullPath, targetPath));
-    } else {
-      files.push({
-        type: "inline",
-        content: fs.readFileSync(fullPath, "utf-8"),
-        target: targetPath,
-      });
-    }
-  }
-  return files;
 }
 
 interface ActiveGenerationEntry {
@@ -686,93 +586,6 @@ async function startServer() {
       }
       gcsSources.push({ name: file.name, ref: parsed.ref });
     }
-    const hasGcsFiles = gcsSources.length > 0;
-    let gcsInstructions = "";
-    if (hasGcsFiles) {
-      gcsInstructions = `The user uploaded ${gcsSources.length} file(s) to Google Cloud Storage. First, you MUST run \`python ${SANDBOX_DOWNLOAD_SCRIPT}\` to download them to ${SANDBOX_DATA_DIR}/ before doing anything else.`;
-    }
-
-    const modeDirectiveMap: Record<string, string> = {
-      auto: "Choose the best analytical method (descriptive aggregations, cohort/segment comparisons, correlations, or ML when predicting/clustering).",
-      deep_stats:
-        "Prioritize rigorous statistical analysis: distributions, quantiles, Pearson/Spearman correlations, group variance, and hypothesis/driver metrics. Install scikit-learn if needed for feature importance.",
-      forecast:
-        "Prioritize time-series decomposition, trend velocity, seasonality, and forward forecasting with explicit backtest accuracy (R2/MAE/RMSE). Install scikit-learn if modeling is needed.",
-      anomaly:
-        "Prioritize data audit & anomaly detection: IQR/Z-score outliers, sudden period-over-period spikes/drops, duplicate/missing-value concentrations, and root-cause drivers.",
-      executive:
-        "Prioritize decision-ready executive KPIs, revenue/volume concentration (Pareto 80/20), top/bottom performers, and concrete business actions.",
-    };
-    const modeDirective = modeDirectiveMap[String(analysisMode)] || modeDirectiveMap.auto;
-    const schemaHintText =
-      typeof schemaHints === "string" && schemaHints.trim()
-        ? `\nCLIENT SCHEMA PRE-SCAN (verify in Python):\n${schemaHints.trim().slice(0, 2500)}\n`
-        : "";
-    const safeQuestionArg = question.replace(/[`$\\"\n\r]/g, " ").trim();
-    const safeDatasetArg = String(effectiveDatasetName ?? "Dataset")
-      .replace(/[`$\\"\n\r]/g, " ")
-      .trim();
-
-    let prompt = "";
-
-    if (isFollowUp) {
-      prompt = `You are an expert principal data analyst continuing an analysis of the dataset "${effectiveDatasetName}".
-
-ANALYSIS MODE: ${analysisMode}
-${modeDirective}
-
-FOLLOW-UP QUESTION:
-${question}
-
-EXECUTE IMMEDIATELY:
-- Your first response MUST be one code_execution call. Do not explain, plan, quote these instructions, or print code as text.
-- Discover source files with glob.glob('./workspace/data/*.csv'), clear prior files under ./workspace/data/analysis/ and ./workspace/charts/ (also remove ./workspace/data/narrative.json if present), and analyze the exact follow-up question with Pandas (auto-detecting delimiter/encoding and cleaning currency/dates cleanly).
-- Do not delete source CSVs, profile.json, or the existing report.json before the replacement report is ready.
-- Save aggregated result CSVs under ./workspace/data/analysis/ (max 50 rows each) and optionally create up to 3 charts using /.agents/skills/visualization/scripts/make_chart.py.
-- Write ./workspace/data/narrative.json with keys: "title", "direct_answer" (detailed Markdown answering the exact question with verified numbers), "executive_summary", "insights" ([{title, detail, metric, value}]), "recommendations" ([string]), "methodology", "limitations", "chart_captions" ({filename: caption}), "table_captions" ({tablename: caption}).
-- If the dataset lacks columns/rows to answer, write data/analysis/limitations.csv (limitation, detail, required_data) and explain clearly in narrative.json.
-- ALWAYS finish the same code_execution call by running:
-  python3 /.agents/skills/reporting/scripts/build_report.py --workspace ./workspace --question "${safeQuestionArg}" --dataset-name "${safeDatasetArg}"
-- After the tool output contains "Report saved", return one short sentence and make no more tool calls.`;
-    } else {
-      const fileNames = uploadedFiles.map((f) => f.name).join(", ");
-      const dataSourceInstructions = `The user provided ${uploadedFiles.length} tabular file(s). ${gcsInstructions} Files are staged at /.agents/data/. Copy them into ./workspace/data/ (ensuring .csv extension if any is .tsv/.txt or copy all: \`cp /.agents/data/* ./workspace/data/\`). Provided file(s): ${fileNames}.`;
-
-      prompt = `You are an expert principal data analyst. Dataset name: "${effectiveDatasetName}".
-
-DATA SOURCE:
-${dataSourceInstructions}
-${schemaHintText}
-ANALYSIS MODE: ${analysisMode}
-${modeDirective}
-
-USER QUESTION:
-${question}
-
-WORKFLOW REQUIREMENT:
-Follow this workflow in order with minimal tool calls (<= 10 code_execution calls total). Combine steps cleanly into 1 setup call, 1 profiling call, 1 comprehensive analysis + narrative.json call, up to 3 make_chart.py calls, and 1 build_report.py call. Once build_report.py prints "Report saved", immediately conclude.
-
-1. STAGE & SET UP:
-  mkdir -p ./workspace/data ./workspace/charts ./workspace/data/analysis && cp /.agents/data/* ./workspace/data/ && (python3 -c "import pandas, numpy, matplotlib" || pip install -r /.agents/requirements.txt --break-system-packages --prefer-binary --no-cache-dir)
-  Install scikit-learn separately only if forecasting, regression, classification, or clustering is needed.
-
-2. EXPLORE & PROFILE:
-  Write one Python script that loads EVERY file in ./workspace/data/ robustly (trying utf-8-sig, utf-8, latin1, cp1252; auto-detecting delimiter via csv.Sniffer among ',', ';', '\\t', '|'; cleaning currency/commas/accounting negatives; safely coercing dates), detects relational join keys across files, and writes './workspace/data/profile.json'.
-
-3. ANALYZE, SAVE TABLES & WRITE NARRATIVE:
-  Write one comprehensive Pandas (and optional sklearn) script answering the EXACT user question:
-  - Save tidy aggregated CSV tables under './workspace/data/analysis/' (<= 50 rows each).
-  - Write './workspace/data/narrative.json' with exact verified figures:
-    {"title": "...", "direct_answer": "Markdown directly answering the question with exact numbers", "executive_summary": "2-4 sentences", "insights": [{"title": "...", "detail": "...", "metric": "...", "value": "..."}], "recommendations": ["..."], "methodology": "...", "limitations": "", "chart_captions": {}, "table_captions": {}}
-
-4. VISUALIZE:
-  Render crisp PNG charts using /.agents/skills/visualization/scripts/make_chart.py (--type supports bar, barh, line, area, scatter, hist, box, pie, donut, heatmap, stacked_bar).
-
-5. BUILD REPORT:
-  python3 /.agents/skills/reporting/scripts/build_report.py --workspace ./workspace --question "${safeQuestionArg}" --dataset-name "${safeDatasetArg}"
-
-*SANDBOX TIP:* Run shell commands using Python subprocess/os.system or '!' prefix inside code_execution cells.`;
-    }
 
     res.writeHead(200, {
       "Content-Type": "text/event-stream",
@@ -782,7 +595,9 @@ Follow this workflow in order with minimal tool calls (<= 10 code_execution call
     });
 
     const sendEvent = (event: any) => {
-      res.write(`data: ${JSON.stringify(event)}\n\n`);
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify(event)}\n\n`);
+      }
     };
     let reportDelivered = false;
     let streamFailed = false;
@@ -790,27 +605,11 @@ Follow this workflow in order with minimal tool calls (<= 10 code_execution call
       streamFailed = true;
       sendEvent({ type: "error", message });
     };
-    let sentSessionEnvironmentId: string | undefined;
-    const sendSessionEnvironment = (environmentIdValue: string | undefined) => {
-      if (
-        !environmentIdValue ||
-        environmentIdValue === "remote" ||
-        !ENV_ID_RE.test(environmentIdValue) ||
-        environmentIdValue === sentSessionEnvironmentId
-      )
-        return;
-      recordOwnedEnvironment(environmentIdValue, clientId);
-      sentSessionEnvironmentId = environmentIdValue;
-      sendEvent({ type: "session", environmentId: environmentIdValue });
-    };
-    sendSessionEnvironment(
-      typeof environmentId === "string" ? environmentId : undefined,
-    );
 
-    // Send a heartbeat every 15 seconds to keep the connection alive
-    // (useful for proxies like VS Code port forwarding that drop idle connections)
     const heartbeatInterval = setInterval(() => {
-      res.write(`:\n\n`); // SSE comment/ping
+      if (!res.writableEnded) {
+        res.write(`:\n\n`);
+      }
     }, 15000);
 
     let isFinished = false;
@@ -822,9 +621,7 @@ Follow this workflow in order with minimal tool calls (<= 10 code_execution call
 
     req.on("aborted", () => {
       if (!isFinished) {
-        console.log(
-          `[analyze] Client aborted request. Agent will continue running in background unless explicitly cancelled.`,
-        );
+        abortController.abort();
       }
       clearInterval(heartbeatInterval);
     });
@@ -833,653 +630,136 @@ Follow this workflow in order with minimal tool calls (<= 10 code_execution call
     });
 
     try {
-      let agentFiles: AgentSource[] = [];
-      if (isFollowUp) {
-        console.log(
-          `[analyze] Continuing session in active environment: "${environmentId}" without interaction chaining.`,
+      if (!(process.env.GEMINI_API_KEY || "").trim()) {
+        sendError(
+          "GEMINI_API_KEY is not set. Please configure your free Gemini API key in Settings > Secrets.",
         );
-        sendEvent({
-          type: "info",
-          message: "Continuing session in active environment...",
-        });
-      } else {
-        console.log(
-          `[analyze] Request received. dataset: "${effectiveDatasetName}", source: ${uploadedFiles.length} uploaded file(s), question: "${question.substring(0, 80)}...", generationId: "${generationId}"`,
-        );
-        console.log(
-          `[analyze] GEMINI_API_KEY presence verified: ${!!process.env.GEMINI_API_KEY}`,
-        );
-        sendEvent({
-          type: "info",
-          message: "Provisioning analysis environment...",
-        });
-
-        console.log(
-          `[analyze] Loading agent files from filesystem path: ${path.join(process.cwd(), "agent")}`,
-        );
-        agentFiles = loadAgentFiles(
-          path.join(process.cwd(), "agent"),
-          "/.agents",
-        );
-
-        // Add inline user dataset files. GCS-backed files are fetched inside
-        // the sandbox by the static `agent/download_gcs.py` using the JSON
-        // manifest built below.
-        for (const file of uploadedFiles) {
-          if (!file.content) continue;
-          agentFiles.push({
-            type: "inline",
-            content: file.content,
-            target: `${SANDBOX_DATA_DIR}/${sanitizeFileName(file.name)}`,
-          });
-        }
-
-        if (hasGcsFiles) {
-          const manifestEntries: GcsManifestEntry[] = gcsSources.map(
-            ({ name, ref }) => ({
-              bucket: ref.bucket,
-              object: ref.object,
-              target: `${SANDBOX_DATA_DIR}/${sanitizeFileName(name)}`,
-            }),
-          );
-          // The manifest is pure data: it is serialized with JSON.stringify and
-          // parsed by the sandbox script. No user-controlled value is spliced
-          // into executable code and no credentials are included. The server
-          // URL is only emitted when the proxy can actually serve something.
-          const anyBucketProxyable = gcsSources.some(({ ref }) =>
-            isBucketProxyAllowed(ref.bucket, allowedBuckets),
-          );
-          agentFiles.push({
-            type: "inline",
-            content: buildGcsManifest({
-              serverUrl: anyBucketProxyable ? getPublicServerUrl(req) : null,
-              files: manifestEntries,
-            }),
-            target: GCS_MANIFEST_TARGET,
-          });
-          console.log(
-            `[analyze] GCS sources: ${gcsSources.map(({ ref }) => formatGcsUri(ref)).join(", ")}`,
-          );
-        }
-        console.log(
-          `[analyze] Finished loading agent files (source: ${uploadedFiles.length} uploaded file(s)). Count: ${agentFiles.length}`,
-        );
-      }
-
-      console.log(
-        `[analyze] Calling createInteraction with prompt: "${prompt.substring(0, 100)}..."`,
-      );
-      let publicServerDomain: string | undefined;
-      if (hasGcsFiles) {
-        try {
-          const pub = getPublicServerUrl(req);
-          if (pub) publicServerDomain = new URL(pub).hostname;
-        } catch {
-          // ignore malformed server URL
-        }
-      }
-      const response = await createInteraction({
-        prompt,
-        stream: true,
-        inlineSources: isFollowUp
-          ? undefined
-          : agentFiles.length > 0
-            ? agentFiles
-            : undefined,
-        environmentId: isFollowUp ? environmentId : undefined,
-        needsGcsDownload: hasGcsFiles,
-        allowedServerDomain: publicServerDomain,
-        signal: abortController.signal,
-      });
-
-      console.log(
-        `[analyze] Gemini API responded. HTTP Status: ${response.status} ${response.statusText}`,
-      );
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.error(
-          `[analyze] Gemini API Non-2xx response. Error Payload: ${errorText}`,
-        );
-
-        let displayMessage = `Agent API error: ${response.status} - ${errorText}`;
-        try {
-          const parsed = JSON.parse(errorText);
-          if (parsed?.error?.message) {
-            displayMessage = parsed.error.message;
-          }
-        } catch (e) {
-          // ignore parsing error, stick to default
-        }
-
-        const isQuotaError =
-          response.status === 429 ||
-          errorText.toLowerCase().includes("quota") ||
-          errorText.toLowerCase().includes("too_many_requests") ||
-          errorText.toLowerCase().includes("resource_exhausted") ||
-          displayMessage.toLowerCase().includes("quota") ||
-          displayMessage.toLowerCase().includes("too_many_requests");
-
-        const isEnvNotFoundError =
-          response.status === 404 ||
-          errorText.toLowerCase().includes("not_found") ||
-          errorText.toLowerCase().includes("environment not found") ||
-          displayMessage.toLowerCase().includes("environment not found") ||
-          displayMessage.toLowerCase().includes("not found or not accessible");
-
-        if (isQuotaError) {
-          displayMessage = `Gemini API Quota Limit Reached: ${displayMessage}. The shared free-tier Google Gemini API Key has run out of request quota. To resolve this, go to Settings > Secrets inside AI Studio to verify your personal Gemini API key or set up billing.`;
-        } else if (isEnvNotFoundError) {
-          displayMessage = `The previous analysis session has expired or the remote environment has been recycled due to inactivity. Please start a fresh analysis session by uploading your CSV files again.`;
-        }
-
-        sendError(displayMessage);
-        res.end();
         return;
       }
 
-      console.log(
-        `[analyze] Response remains ok. Constructing SSE stream reader...`,
-      );
-      let accumulatedText = "";
-      let envId: string | undefined = environmentId;
-      let interactionId: string | undefined;
-      let reportArtifactReady = false;
+      let sessionTables: ParsedTable[] = [];
+      let previousTurns: Array<{ question: string; summary: string }> = [];
+      let activeEnvId =
+        typeof environmentId === "string" && environmentId.trim()
+          ? environmentId.trim()
+          : `free-${crypto.randomUUID()}`;
 
-      let eventCount = 0;
-      for await (const event of streamInteraction(response)) {
-        eventCount++;
-        console.log(
-          `[analyze] SSE yields streaming event #${eventCount}: type="${event.type}"`,
-        );
-        if (event.type === "done") {
-          console.log(
-            `[analyze] Received explicit "done" marker from interaction stream.`,
+      if (isFollowUp) {
+        const existing = freeAnalysisSessions.get(activeEnvId);
+        if (!existing || existing.clientId !== clientId) {
+          sendError(
+            "The previous analysis session has expired. Please upload or select your CSV files again to start a fresh session.",
           );
-          break;
+          return;
         }
-        if (event.type === "interaction") {
-          envId = extractEnvironmentId(event.interaction) || envId;
-          interactionId =
-            extractInteractionId(event.interaction) || interactionId;
-          sendSessionEnvironment(envId);
-          console.log(
-            `[analyze] Interaction created. Environment ID: "${envId}", interaction ID: "${interactionId}"`,
-          );
-        }
-        if (event.type === "complete") {
-          envId = extractEnvironmentId(event.interaction) || envId;
-          interactionId =
-            extractInteractionId(event.interaction) || interactionId;
-          sendSessionEnvironment(envId);
-          console.log(
-            `[analyze] Interaction completed. Extracted environment ID: "${envId}"`,
-          );
-          const usage = event.interaction?.usage as any;
-          if (usage) {
-            console.log(
-              `[agent] Token usage: ${usage.total_tokens} total tokens (${usage.total_input_tokens} input, ${usage.total_output_tokens} output, ${usage.total_thought_tokens || 0} thought, ${usage.total_cached_tokens || 0} cached)`,
-            );
-          }
-
-          // Fallback extraction: iterate and combine text from all elements of the steps array
-          const stepsObj = event.interaction?.steps as any[];
-          if (Array.isArray(stepsObj)) {
-            let combinedStepsText = "";
-            for (const step of stepsObj) {
-              const isReasoningStep =
-                step.type === "thinking" ||
-                step.type === "thought" ||
-                step.type === "reasoning";
-              if (!isReasoningStep && Array.isArray(step.content)) {
-                for (const part of step.content) {
-                  if (part && typeof part === "object") {
-                    if (part.type === "text" && part.text) {
-                      combinedStepsText += part.text;
-                    } else if (part.text && part.type !== "thought") {
-                      combinedStepsText += part.text;
-                    }
-                  } else if (typeof part === "string") {
-                    combinedStepsText += part;
-                  }
-                }
-              }
-            }
-            if (
-              combinedStepsText &&
-              combinedStepsText.length > accumulatedText.length
-            ) {
-              console.log(
-                `[analyze] Dynamic steps recovery: Reconstructed text of length ${combinedStepsText.length} exceeds accumulated text of length ${accumulatedText.length}. Restoring fallback text.`,
-              );
-              accumulatedText = combinedStepsText;
-            }
-          }
-        }
-
-        // Log events to the terminal as well
-        if (event.type === "thinking")
-          console.log(
-            `[agent] thinking delta: ${event.text?.substring(0, 30)}...`,
-          );
-        else if (event.type === "tool_call") {
-          console.log(`[agent] tool_call: ${event.name}`);
-          console.log(
-            `[agent] args:`,
-            JSON.stringify(event.arguments, null, 2),
-          );
-        } else if (event.type === "tool_result") {
-          console.log(`[agent] tool_result for tool: ${event.name}`);
-          if (
-            event.result?.includes("Report saved to") &&
-            event.result.includes("report.json")
-          ) {
-            reportArtifactReady = true;
-            console.log(
-              "[analyze] Agent confirmed report.json was saved in the sandbox.",
-            );
-          }
-        } else if (event.type === "text") {
-          console.log(
-            `[agent] text output segment: ${event.text?.substring(0, 30)}...`,
-          );
-        }
-
-        sendEvent(event);
-
-        if (event.type === "text" && event.text) {
-          accumulatedText += event.text;
-        }
-        if (reportArtifactReady && envId) {
-          console.log(
-            "[analyze] report.json is ready; stopping stream consumption and retrieving the sandbox snapshot.",
-          );
-          break;
-        }
-      }
-
-      // If the hosted SSE connection closed before interaction.completed,
-      // recover the environment ID from the interaction resource itself.
-      if (!envId && interactionId) {
-        try {
-          const interactionPath = interactionId.startsWith("interactions/")
-            ? interactionId
-            : `interactions/${interactionId}`;
-          const interactionRes = await fetch(
-            `${API_BASE_URL}/${interactionPath}`,
-            {
-              headers: {
-                "x-goog-api-key": process.env.GEMINI_API_KEY || "",
-                "Api-Revision": "2026-05-20",
-                "x-goog-api-client": "applet-ai-data-analyst/1.0.0",
-              },
-              redirect: "error",
-            },
-          );
-          if (interactionRes.ok) {
-            const interactionData = await interactionRes.json();
-            envId = extractEnvironmentId(interactionData);
-            sendSessionEnvironment(envId);
-            console.log(
-              `[analyze] Recovered environment ID from interaction resource: "${envId}"`,
-            );
-          } else {
-            console.warn(
-              `[analyze] Could not recover interaction metadata: ${interactionRes.status} ${interactionRes.statusText}`,
-            );
-          }
-        } catch (metadataErr) {
-          console.warn(
-            "[analyze] Interaction metadata recovery failed:",
-            metadataErr,
-          );
-        }
-      }
-
-      // Fallback: if the agent emitted the report JSON inline in its text output, parse it.
-      if (accumulatedText) {
-        try {
-          const blocks = extractJsonBlocks(accumulatedText);
-          const reportBlock = blocks
-            .reverse()
-            .find(
-              (b: any) =>
-                b &&
-                typeof b === "object" &&
-                (b.executive_summary || b.insights || b.title),
-            );
-          if (reportBlock) {
-            reportDelivered = true;
-            sendEvent({ type: "report_data", data: reportBlock });
-          }
-        } catch (e) {
-          console.error(
-            "Failed to parse JSON blocks fallback from accumulated text:",
-            e,
-          );
-        }
-      }
-
-      if (envId) {
+        sessionTables = existing.tables;
+        previousTurns = existing.turns;
         sendEvent({
           type: "info",
-          message: reportArtifactReady
-            ? "Report created. Retrieving dashboard files..."
-            : "Retrieving report and charts from the analysis environment...",
+          message: "Continuing analysis with Gemini...",
         });
-        try {
-          if (!ENV_ID_RE.test(envId)) {
-            throw new Error("Invalid environment ID format");
+      } else {
+        sendEvent({
+          type: "info",
+          message: "Parsing and profiling CSV tables...",
+        });
+
+        const parsedTables: ParsedTable[] = [];
+        const gcsToken = gcsSources.length > 0 ? await getGcpAccessToken() : null;
+
+        for (const file of uploadedFiles) {
+          let csvText = file.content || "";
+          if (!csvText && file.gsUri) {
+            const parsedUri = parseGcsUri(file.gsUri);
+            if (parsedUri.ok) {
+              const proxyable = isBucketProxyAllowed(parsedUri.ref.bucket, allowedBuckets);
+              const headers: Record<string, string> =
+                proxyable && gcsToken ? { Authorization: `Bearer ${gcsToken}` } : {};
+              const gcsRes = await fetch(buildGcsObjectMediaUrl(parsedUri.ref), {
+                headers,
+                signal: abortController.signal,
+              });
+              if (!gcsRes.ok) {
+                throw new Error(
+                  `Failed to download "${file.name}" from Cloud Storage (${gcsRes.status}).`,
+                );
+              }
+              csvText = await gcsRes.text();
+            }
           }
-          const downloadUrl = `${API_BASE_URL}/files/environment-${encodeURIComponent(envId)}:download?alt=media`;
-          let res: Response | null = null;
-          for (let attempt = 1; attempt <= 5; attempt++) {
-            res = await fetch(downloadUrl, {
-              headers: { "x-goog-api-key": process.env.GEMINI_API_KEY || "" }, redirect: "error",
-            });
-            if (
-              res.ok ||
-              ![404, 409, 425].includes(res.status) ||
-              attempt === 5
-            )
-              break;
-            console.log(
-              `[analyze] Environment snapshot not ready (attempt ${attempt}/5). Retrying...`,
-            );
-            await new Promise((resolve) => setTimeout(resolve, attempt * 1000));
+
+          if (csvText.trim()) {
+            const parsed = parseAndProfileCsv(sanitizeFileName(file.name), csvText);
+            if (parsed.rowCount > 0 || parsed.columnCount > 0) {
+              parsedTables.push(parsed);
+            }
           }
-
-          if (res?.ok) {
-            const arrayBuffer = await res.arrayBuffer();
-            const tarBuffer = Buffer.from(arrayBuffer);
-            const extractedFiles = extractTarInMemory(tarBuffer);
-
-            let report: any = null;
-            let sandboxProfile: any = null;
-            // Map of chart basename -> chart image URL
-            const chartImages: Record<string, string> = {};
-
-            // Prepare unguessable UUID run directory for chart image output
-            const runId = "gen-" + crypto.randomUUID();
-            const outputDirRoot = path.join(process.cwd(), "output");
-            const chartRunDir = path.join(outputDirRoot, runId, "charts");
-            fs.mkdirSync(chartRunDir, { recursive: true });
-
-            for (const [filePath, fileContent] of Object.entries(
-              extractedFiles,
-            )) {
-              const normalized = filePath.replace(/^\.\//, "");
-              if (
-                normalized.endsWith("data/profile.json") ||
-                normalized.endsWith("/profile.json") ||
-                normalized === "profile.json"
-              ) {
-                try {
-                  sandboxProfile = JSON.parse(fileContent.toString("utf8"));
-                  sendEvent({ type: "profile_data", data: sandboxProfile });
-                } catch (err) {
-                  console.error("Failed to parse profile.json from memory:", err);
-                }
-              } else if (
-                normalized.endsWith("data/report.json") ||
-                normalized.endsWith("/report.json") ||
-                normalized === "report.json"
-              ) {
-                try {
-                  report = JSON.parse(fileContent.toString("utf8"));
-                } catch (err) {
-                  console.error(
-                    "Failed to parse report.json from memory:",
-                    err,
-                  );
-                }
-              } else if (
-                normalized.includes("charts/") &&
-                /\.(png|jpg|jpeg)$/i.test(normalized)
-              ) {
-                let base = normalized.split("/").pop() as string;
-                if (!/^[A-Za-z0-9_.-]+\.(png|jpe?g)$/i.test(base)) {
-                  const ext = base.split(".").pop() || "png";
-                  base = `chart-${Object.keys(chartImages).length + 1}.${ext}`;
-                }
-                const targetFilePath = path.join(chartRunDir, base);
-                try {
-                  fs.writeFileSync(targetFilePath, fileContent);
-                  chartImages[base] = `/output/${runId}/charts/${base}`;
-                } catch (writeErr) {
-                  console.error(`Failed to write chart ${base} to disk:`, writeErr);
-                }
-              }
-            }
-
-            const reportMatchesCurrentQuestion =
-              typeof report?.question === "string" &&
-              report.question.trim().toLowerCase() ===
-                question.trim().toLowerCase();
-            if (
-              isFollowUp &&
-              !reportArtifactReady &&
-              !reportMatchesCurrentQuestion
-            ) {
-              console.warn(
-                "[analyze] Follow-up stream ended without producing a replacement report. Preserving the existing dashboard.",
-              );
-              sendError(
-                "The follow-up analysis stopped before it could update the dashboard. Your previous report has been preserved; please try the question again.",
-              );
-              return;
-            }
-
-            if (!report) {
-              console.log(
-                "[analyze] report.json was not found in the tar archive. Generating server-side fallback report...",
-              );
-              const displayTables: any[] = [];
-
-              for (const [filePath, fileContent] of Object.entries(
-                extractedFiles,
-              )) {
-                const normalized = filePath.replace(/^\.\//, "");
-                if (
-                  normalized.endsWith(".csv") &&
-                  !normalized.includes("data/report.json")
-                ) {
-                  try {
-                    const csvText = fileContent.toString("utf8");
-                    const lines = csvText
-                      .split("\n")
-                      .map((l) => l.trim())
-                      .filter(Boolean);
-                    if (lines.length > 0) {
-                      const headers = lines[0]
-                        .split(",")
-                        .map((h) => h.replace(/^["']|["']$/g, ""));
-                      const rows = lines.slice(1, 21).map((line) => {
-                        return line
-                          .split(",")
-                          .map((val) => val.replace(/^["']|["']$/g, ""));
-                      });
-                      const filename =
-                        normalized.split("/").pop() || "table.csv";
-                      const title = filename
-                        .replace(/\.csv$/i, "")
-                        .replace(/_/g, " ")
-                        .replace(/\b\w/g, (c) => c.toUpperCase());
-                      displayTables.push({
-                        title,
-                        columns: headers,
-                        rows,
-                        caption: `Generated data table: ${filename}`,
-                      });
-                    }
-                  } catch (csvErr) {
-                    console.error(
-                      `Failed to parse csv fallback for ${normalized}:`,
-                      csvErr,
-                    );
-                  }
-                }
-              }
-
-              if (
-                displayTables.length > 0 ||
-                Object.keys(chartImages).length > 0 ||
-                accumulatedText
-              ) {
-                let summary =
-                  "The data analyst has finished processing your calculations.";
-                if (accumulatedText) {
-                  summary = accumulatedText
-                    .replace(/```json[\s\S]*?```/g, "")
-                    .trim();
-                  if (summary.length > 500) {
-                    summary = summary.substring(0, 500) + "...";
-                  }
-                }
-
-                report = {
-                  dataset_name: effectiveDatasetName || "Dataset",
-                  question: question,
-                  title: `Analysis Report: ${effectiveDatasetName || "Dataset"}`,
-                  executive_summary: summary,
-                  insights: [
-                    {
-                      title: "Calculations Completed",
-                      detail:
-                        "The analysis successfully completed the necessary Python computations. Explore the generated data tables and supporting documents below.",
-                      metric: "Status",
-                      value: "Success",
-                    },
-                  ],
-                  charts: [],
-                  tables: displayTables,
-                  methodology:
-                    "Computed using Pandas inside the sandboxed data analyst workspace.",
-                  recommendations: [
-                    "Review the structured output tables and charts below for specific metrics.",
-                  ],
-                  generated_at: new Date().toISOString().split("T")[0],
-                };
-              }
-            }
-
-            if (report) {
-              // Embed chart image data into the referenced chart entries by matching basename.
-              if (Array.isArray(report.charts)) {
-                for (const chart of report.charts) {
-                  if (
-                    chart &&
-                    typeof chart === "object" &&
-                    typeof chart.file === "string"
-                  ) {
-                    const base = chart.file.split("/").pop() as string;
-                    if (chartImages[base]) {
-                      chart.image = chartImages[base];
-                    }
-                  }
-                }
-              }
-
-              // Append any rendered charts the report didn't explicitly reference.
-              const referenced = new Set(
-                (Array.isArray(report.charts) ? report.charts : [])
-                  .map((c: any) =>
-                    typeof c?.file === "string"
-                      ? c.file.split("/").pop()
-                      : null,
-                  )
-                  .filter(Boolean),
-              );
-              const extras = Object.keys(chartImages)
-                .filter((base) => !referenced.has(base))
-                .map((base) => ({
-                  title: base.replace(/\.[^.]+$/, "").replace(/_/g, " "),
-                  file: `charts/${base}`,
-                  caption: "",
-                  type: "bar",
-                  image: chartImages[base],
-                }));
-              if (extras.length > 0) {
-                report.charts = [
-                  ...(Array.isArray(report.charts) ? report.charts : []),
-                  ...extras,
-                ];
-              }
-
-              if (needsNarrativeEnrichment(report)) {
-                sendEvent({
-                  type: "info",
-                  message: "Synthesizing query-tailored executive answer...",
-                });
-                report = await enrichReportWithGemini({
-                  report,
-                  question,
-                  datasetName: effectiveDatasetName,
-                  analysisMode: String(analysisMode || "auto"),
-                  profile: sandboxProfile,
-                  agentText: accumulatedText,
-                });
-              }
-
-              report.analysis_mode = String(analysisMode || "auto");
-              reportDelivered = true;
-              sendEvent({ type: "report_data", data: report });
-            } else {
-              console.error(
-                "report.json was not found in the extracted tar archive",
-              );
-              sendError("The analysis ran but report.json was not produced.");
-            }
-          } else {
-            const errBody = res ? await res.text() : "No response received";
-            console.error("Failed to download snapshot:", errBody);
-            let displayMessage = `Failed to retrieve files from the analysis environment: ${errBody}`;
-            try {
-              const parsed = JSON.parse(errBody);
-              if (parsed?.error?.message) {
-                const msg = parsed.error.message.toLowerCase();
-                if (
-                  msg.includes("not found") ||
-                  msg.includes("not accessible")
-                ) {
-                  displayMessage =
-                    "The previous analysis session has expired or the remote environment has been recycled due to inactivity. Please start a fresh analysis session by uploading your CSV files again.";
-                } else {
-                  displayMessage = parsed.error.message;
-                }
-              }
-            } catch (e) {
-              if (
-                errBody.toLowerCase().includes("not found") ||
-                errBody.toLowerCase().includes("not accessible")
-              ) {
-                displayMessage =
-                  "The previous analysis session has expired or the remote environment has been recycled due to inactivity. Please start a fresh analysis session by uploading your CSV files again.";
-              }
-            }
-            sendError(displayMessage);
-          }
-        } catch (err: any) {
-          console.error("Error processing snapshot in memory:", err);
-          sendError(`Error extracting analysis files: ${err.message}`);
         }
+
+        if (parsedTables.length === 0) {
+          sendError("No readable CSV rows or headers were found in the uploaded files.");
+          return;
+        }
+
+        sessionTables = parsedTables;
+        saveFreeSession(activeEnvId, {
+          clientId,
+          tables: sessionTables,
+          turns: [],
+        });
       }
 
-      isFinished = true;
-      if (!reportDelivered && !streamFailed) {
-        sendError(
-          "The analysis stream ended before a dashboard report was produced.",
-        );
+      sendEvent({ type: "session", environmentId: activeEnvId });
+
+      const { report: initialReport, profilePayload } = await runFreeGeminiAnalysis({
+        tables: sessionTables,
+        question: question.trim(),
+        datasetName: String(effectiveDatasetName || "Dataset"),
+        analysisMode: String(analysisMode || "auto"),
+        schemaHints: typeof schemaHints === "string" ? schemaHints : undefined,
+        previousTurns,
+        signal: abortController.signal,
+        onEvent: (ev) => sendEvent(ev),
+      });
+
+      if (profilePayload) {
+        sendEvent({ type: "profile_data", data: profilePayload });
       }
-      if (reportDelivered && !streamFailed) {
-        sendEvent({ type: "status", status: "completed" });
+
+      let finalReport: any = initialReport;
+      if (needsNarrativeEnrichment(finalReport)) {
+        sendEvent({
+          type: "info",
+          message: "Refining executive summary...",
+        });
+        finalReport = await enrichReportWithGemini({
+          report: finalReport,
+          question: question.trim(),
+          datasetName: String(effectiveDatasetName || "Dataset"),
+          analysisMode: String(analysisMode || "auto"),
+          profile: profilePayload,
+        });
       }
+
+      finalReport.analysis_mode = String(analysisMode || "auto");
+
+      const currentSession = freeAnalysisSessions.get(activeEnvId);
+      if (currentSession) {
+        currentSession.turns.push({
+          question: question.trim(),
+          summary: String(finalReport.executive_summary || finalReport.direct_answer || "").slice(0, 600),
+        });
+      }
+
+      reportDelivered = true;
+      sendEvent({ type: "report_data", data: finalReport });
+      sendEvent({ type: "status", status: "completed" });
     } catch (err: any) {
-      if (err.name === "AbortError") {
-        console.log(`[analyze] Agent interaction aborted successfully.`);
+      if (err?.name === "AbortError") {
+        console.log(`[analyze] Analysis aborted cleanly.`);
       } else {
         console.error(`[analyze] Error:`, err);
-        sendError(err instanceof Error ? err.message : "Unknown error");
+        sendError(err instanceof Error ? err.message : "Analysis failed.");
       }
     } finally {
       isFinished = true;
@@ -1490,16 +770,12 @@ Follow this workflow in order with minimal tool calls (<= 10 code_execution call
       ) {
         activeGenerations.delete(generationId);
       }
-      res.end();
-
-      // Files are kept for follow-up chats. They are only deleted when clicking "New Analysis" (POST /api/clear-files).
-      /*
-     if (!isFollowUp && uploadedFiles.length > 0) {
-       deleteGcsFiles(uploadedFiles).catch(err => {
-         console.error("[analyze] Error in background deleteGcsFiles:", err);
-       });
-     }
-     */
+      if (!reportDelivered && !streamFailed && !abortController.signal.aborted) {
+        sendError("Analysis ended before a report was produced.");
+      }
+      if (!res.writableEnded) {
+        res.end();
+      }
     }
   });
 

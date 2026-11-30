@@ -290,23 +290,43 @@ export const ReportDashboard: React.FC<ReportDashboardProps> = ({
               reader.onloadend = () => resolve(reader.result as string);
               reader.readAsDataURL(blob);
             });
-            const dims = await new Promise<{ w: number; h: number }>((resolve) => {
+            const imgInfo = await new Promise<{ w: number; h: number; pngDataUrl: string }>((resolve) => {
               const img = new Image();
-              img.onload = () =>
-                resolve({ w: img.naturalWidth || 900, h: img.naturalHeight || 520 });
-              img.onerror = () => resolve({ w: 900, h: 520 });
+              img.onload = () => {
+                const w = img.naturalWidth || 900;
+                const h = img.naturalHeight || 520;
+                if (dataUrl.startsWith('data:image/svg+xml')) {
+                  try {
+                    const canvas = document.createElement('canvas');
+                    canvas.width = w * 2;
+                    canvas.height = h * 2;
+                    const ctx = canvas.getContext('2d');
+                    if (ctx) {
+                      ctx.fillStyle = '#FFFFFF';
+                      ctx.fillRect(0, 0, canvas.width, canvas.height);
+                      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                      resolve({ w, h, pngDataUrl: canvas.toDataURL('image/png') });
+                      return;
+                    }
+                  } catch {
+                    // fall back to original
+                  }
+                }
+                resolve({ w, h, pngDataUrl: dataUrl });
+              };
+              img.onerror = () => resolve({ w: 900, h: 520, pngDataUrl: dataUrl });
               img.src = dataUrl;
             });
             const maxW = contentWidth;
             const maxH = 95;
             let imgW = maxW;
-            let imgH = (dims.h * imgW) / dims.w;
+            let imgH = (imgInfo.h * imgW) / imgInfo.w;
             if (imgH > maxH) {
               imgH = maxH;
-              imgW = (dims.w * imgH) / dims.h;
+              imgW = (imgInfo.w * imgH) / imgInfo.h;
             }
             checkPageBreak(imgH + 8);
-            pdf.addImage(dataUrl, 'PNG', margin + (contentWidth - imgW) / 2, y, imgW, imgH);
+            pdf.addImage(imgInfo.pngDataUrl, 'PNG', margin + (contentWidth - imgW) / 2, y, imgW, imgH);
             y += imgH + 8;
           }
         } catch {
@@ -697,11 +717,13 @@ export const ReportDashboard: React.FC<ReportDashboardProps> = ({
                 {zoomedChart.image && (
                   <a
                     href={zoomedChart.image}
-                    download={`${zoomedChart.title.replace(/[^a-z0-9]/gi, '_')}.png`}
+                    download={`${zoomedChart.title.replace(/[^a-z0-9]/gi, '_')}.${
+                      zoomedChart.image.startsWith('data:image/svg+xml') ? 'svg' : 'png'
+                    }`}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    PNG
+                    {zoomedChart.image.startsWith('data:image/svg+xml') ? 'SVG' : 'PNG'}
                   </a>
                 )}
                 <button

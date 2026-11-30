@@ -87,13 +87,12 @@ function waitForRetry(delayMs: number, signal: AbortSignal): Promise<void> {
 }
 
 function stageFromCommand(cmd: string): string | null {
+  if (/query_dataset/.test(cmd)) return 'Querying and aggregating data...';
+  if (/statistical_analysis/.test(cmd)) return 'Running statistical analysis...';
+  if (/create_chart|make_chart\.py/.test(cmd)) return 'Rendering visualizations...';
+  if (/finalize_report|build_report\.py/.test(cmd)) return 'Compiling final report...';
   if (/curl|wget|gsutil|storage\.googleapis|download_gcs/.test(cmd)) return 'Loading dataset...';
   if (/profil(e|ing)|profile\.json/.test(cmd)) return 'Profiling schema & types...';
-  if (cmd.includes('make_chart.py')) return 'Rendering charts...';
-  if (cmd.includes('build_report.py')) return 'Compiling final report...';
-  if (/sklearn|RandomForest|KMeans|LinearRegression|LogisticRegression/.test(cmd)) return 'Running statistical/ML model...';
-  if (/groupby|merge|pivot|pd\.|pandas|resample/.test(cmd)) return 'Executing Pandas analysis...';
-  if (cmd.includes('pip install')) return 'Preparing Python environment...';
   return null;
 }
 
@@ -436,7 +435,7 @@ const App: React.FC = () => {
 
     setActiveWorkspaceTab('report');
     setStatus('running');
-    setStage('Provisioning Python sandbox...');
+    setStage('Inspecting dataset schema...');
     setErrorMsg(null);
 
     const controller = new AbortController();
@@ -461,7 +460,7 @@ const App: React.FC = () => {
       text: '',
       status: 'running',
       logs: [],
-      stage: 'Provisioning Python sandbox...',
+      stage: 'Inspecting dataset schema...',
       question: queryText,
       mode: analysisMode,
     };
@@ -559,7 +558,7 @@ const App: React.FC = () => {
               }
               break;
             case 'tool_call': {
-              const cmd = String(event.arguments?.command ?? event.arguments?.code ?? '');
+              const cmd = `${event.name ?? ''} ${String(event.arguments?.command ?? event.arguments?.code ?? '')}`;
               const s = stageFromCommand(cmd);
               if (s) setStage(s);
               pushLog({ type: 'tool_call', name: event.name, args: event.arguments });
@@ -1261,7 +1260,7 @@ const App: React.FC = () => {
                               <FormattedMarkdown content={msg.text} className="text-xs" />
                             ) : msg.status === 'running' ? (
                               <div className="text-slate-500 font-mono">
-                                {msg.stage || 'Running Python analysis...'}
+                                {msg.stage || 'Running data analysis...'}
                               </div>
                             ) : msg.report?.executive_summary ? (
                               <p className="text-slate-700 leading-relaxed">
@@ -1274,7 +1273,7 @@ const App: React.FC = () => {
                     )
                   ) : logs.length === 0 ? (
                     <p className="text-slate-400 text-center py-6">
-                      Python sandbox executions and output logs appear here during runs.
+                      Analytical queries, statistical runs, and chart generation logs appear here during runs.
                     </p>
                   ) : (
                     logs.map((log) => <ActivityLogRow key={log.id} log={log} />)
@@ -1315,7 +1314,7 @@ const App: React.FC = () => {
                           Analyzing {datasetName}
                         </h2>
                         <p className="text-sm text-slate-500">
-                          The sandboxed Python agent is profiling columns, computing exact Pandas aggregations, and rendering charts. Meanwhile, you can browse Data Explorer, Schema & Quality, or Interactive Studio in the top bar.
+                          DataLens is profiling columns, computing exact aggregations and statistics, and rendering charts using the Gemini API. Meanwhile, you can browse Data Explorer, Schema & Quality, or Interactive Studio in the top bar.
                         </p>
                       </div>
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
